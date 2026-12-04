@@ -1,8 +1,10 @@
 import { parseCommand } from './commands'
 import { grabFrames, grabRange, type Frame } from './frames'
-import { runOps, type Op } from './ops'
+import { runPlan, type Op, type StepResult } from './ops'
 import { ed } from './store'
 import { clipLen, fmt, languageName, timelineWords, totalDuration, type Project } from './project'
+import { route } from '../shared/route'
+import type { PlanMeta } from '../shared/plan'
 
 export type ChatTurn = { role: 'user' | 'assistant'; content: string }
 
@@ -18,8 +20,8 @@ export async function checkAI(): Promise<boolean> {
   return aiAvailable
 }
 
-/** A compact description of the edit, so the assistant knows what it is working on. */
-export function describe(p: Project, playhead: number): string {
+/** A compact description of the edit (no transcript), so the assistant knows what it is working on. */
+export function describeEdit(p: Project, playhead: number): string {
   const T = totalDuration(p)
   const lines: string[] = []
   lines.push(`Duration ${T.toFixed(2)}s, format ${p.aspect} (${p.fit}), playhead at ${playhead.toFixed(2)}s.`)
@@ -58,12 +60,78 @@ export function describe(p: Project, playhead: number): string {
   lines.push(`Fades and music: Fade in ${p.fadeIn}s, fade out ${p.fadeOut}s. Music: ${p.music ? `yes, volume ${p.music.volume}` : 'none'}.`)
   const langs = [...new Set(Object.values(p.languages))]
   if (langs.length) lines.push(`Spoken language: ${langs.map(languageName).join(', ')}. Write on-screen text in that language unless the user asks otherwise.`)
-  const words = timelineWords(p)
-  if (words.length) {
-    lines.push('Transcript (index:word@timeline seconds):')
-    lines.push(words.slice(0, 2500).map((w) => `${w.i}:${w.text}@${w.t0.toFixed(2)}`).join(' '))
-  } else lines.push(Object.keys(p.transcribed).length ? 'Transcript: no speech found.' : 'Not transcribed yet (use the transcribe step if you need the words).')
+  if (!timelineWords(p).length) lines.push(Object.keys(p.transcribed).length ? 'Transcript: no speech found.' : 'Not transcribed yet (use the transcribe step if you need the words).')
   return lines.join('\n')
+}
+
+/** Every word with its index and time; "|" marks a pause of half a second or more. */
+export function transcriptWords(p: Project): string {
+  const words = timelineWords(p)
+  return words.map((w, k) => `${k && w.t0 - words[k - 1].t1 >= 0.5 ? '| ' : ''}${w.i}:${w.text}@${w.t0.toFixed(2)}`).join(' ')
+}
+
+/** The transcript in sentences with their word index range and times (a third of the size). */
+export function transcriptSegments(p: Project): string {
+  const words = timelineWords(p)
+  const out: string[] = []
+  let a = 0
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k]
+    const next = words[k + 1]
+    const end = !next || /[.!?]$/.test(w.text) || next.t0 - w.t1 >= 0.6 || k - a >= 24
+    if (!end) continue
+    const span = words.slice(a, k + 1)
+    out.push(`[${span[0].i}-${w.i}] ${span[0].t0.toFixed(1)}-${w.t1.toFixed(1)}: ${span.map((x) => x.text).join(' ')}`)
+    a = k + 1
+  }
+  return out.join('\n')
+}
+
+/** Facts the server uses to check a plan before it runs. */
+export function planMeta(p: Project): PlanMeta {
+  return {
+    duration: +totalDuration(p).toFixed(3),
+    words: timelineWords(p).length,
+    ids: [...p.texts, ...p.zooms, ...p.effects, ...p.pips, ...p.graphics, ...p.sounds, ...p.overlays].map((x) => x.id),
+    images: Object.values(p.media).filter((m) => m.kind === 'image').map((m) => m.id),
+    clips: p.clips.length,
+    hasMusic: !!p.music,
+  }
+}
+
+export type Answer = {
+  reply: string
+  steps: Op[]
+  issues: string[]
+  confirm: string | null
+  offline: boolean
+  cost?: number
+}
+
+const ERRORS: Record<string, string> = {
+  rate_limited: 'Too many requests in a minute. Wait a moment and try again.',
+  limit_reached: "You've reached today's assistant limit. It resets tomorrow.",
+  busy: 'The assistant is busy right now. Try again in a moment.',
+  timeout: 'The assistant took too long. Try again, or ask for a smaller change.',
+  too_big: 'This request is too big for one go. Try a shorter part of the video.',
+  too_large: 'That request is too large. Try fewer or smaller reference images.',
+}
+export class AssistantError extends Error {}
+
+async function post(body: object): Promise<any> {
+  // one retry on a dropped connection; the same request id means the server never runs it twice
+  for (let attempt = 0; ; attempt++) {
+    let r: Response
+    try {
+      r = await fetch('/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    } catch {
+      if (attempt < 1) continue
+      throw new AssistantError('Could not reach the assistant. Check your connection and try again.')
+    }
+    const j = await r.json().catch(() => ({}))
+    if (r.ok) return j
+    throw new AssistantError(j.message || ERRORS[j.error] || 'Something went wrong reaching the assistant. Try again in a moment.')
+  }
 }
 
 export async function askAssistant(
@@ -72,66 +140,76 @@ export async function askAssistant(
   playhead: number,
   mode: 'chat' | 'auto' = 'chat',
   refs: string[] = [], // reference images the user attached, base64 jpeg/png data URLs
-): Promise<{ reply: string; ops: Op[]; offline: boolean }> {
+): Promise<Answer> {
   const last = history[history.length - 1].content
   if (await checkAI()) {
+    const r = route({ text: last, mode, refs: refs.length, hasTranscript: timelineWords(p).length > 0 })
     let frames: Frame[] = []
     try {
-      frames = await grabFrames(p, mode === 'auto' ? 48 : 24)
-      // what the user is looking at right now
-      if (mode === 'chat') frames.push(...(await grabRange(p, playhead, playhead, 1, 768)).map((f) => ({ ...f, label: 'playhead' })))
+      if (r.frames) frames = await grabFrames(p, r.frames)
+      if (r.playhead) frames.push(...(await grabRange(p, playhead, playhead, 1, 768)).map((f) => ({ ...f, label: 'playhead' })))
     } catch {
       /* frames are a bonus */
     }
-    let closer: Frame[] = []
-    let note = ''
+    const base = {
+      mode,
+      messages: history.slice(-12),
+      context: { edit: describeEdit(p, playhead), words: r.transcript === 'words' ? transcriptWords(p) : undefined, segments: r.transcript !== 'none' ? transcriptSegments(p) : undefined },
+      meta: planMeta(p),
+      refs,
+    }
+    let closer: { ranges: string } | undefined
+    let cost = 0
     // the assistant may ask to look closer at a stretch (to time things exactly); up to two rounds
     for (let round = 0; round < 3; round++) {
-      const r = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ messages: history.slice(-16), state: describe(p, playhead) + note, frames: [...frames, ...closer], refs, mode }),
-      })
-      if (!r.ok) break
-      const j = await r.json()
-      const ops: Op[] = Array.isArray(j.ops) ? j.ops : []
-      const looks = ops.filter((o) => o.type === 'view_frames')
-      if (!looks.length || round === 2) return { reply: j.reply ?? '', ops: ops.filter((o) => o.type !== 'view_frames'), offline: false }
-      // up to 8 stretches, 64 frames in all per round
-      const per = Math.max(4, Math.floor(64 / Math.min(8, looks.length)))
-      closer = []
+      const j = await post({ ...base, requestId: crypto.randomUUID(), frames, closer })
+      cost += j.usage?.cost ?? 0
+      const steps: Op[] = Array.isArray(j.steps) ? j.steps : []
+      const looks = steps.filter((o) => o.type === 'view_frames')
+      if (!looks.length || round === 2)
+        return { reply: j.reply ?? '', steps: steps.filter((o) => o.type !== 'view_frames'), issues: j.issues ?? [], confirm: j.confirm ?? null, offline: false, cost }
+      // up to 8 stretches, 32 frames in all per round
+      const per = Math.max(3, Math.floor(32 / Math.min(8, looks.length)))
+      frames = []
       for (const v of looks.slice(0, 8)) {
         const a = Number(v.start) || 0
         const b = Number(v.end) || a + 2
-        closer.push(...(await grabRange(p, a, b, Math.min(per, Number(v.count) || Math.ceil((b - a) * 4)), 640)))
+        frames.push(...(await grabRange(p, a, b, Math.min(per, Number(v.count) || Math.ceil((b - a) * 4)), 640)))
       }
-      note = `\n\nYou asked to look closer: the extra frames from ${looks.map((v) => `${v.start}-${v.end}s`).join(', ')} are attached. Now make the edit (no more view_frames unless really needed).`
+      closer = { ranges: looks.map((v) => `${v.start}-${v.end}s`).join(', ') }
     }
-    if (mode === 'auto') throw new Error('The assistant is unavailable right now.')
   }
   const parsed = parseCommand(last, p, playhead)
-  if (parsed) return { ...parsed, offline: true }
+  if (parsed) return { reply: parsed.reply, steps: parsed.ops, issues: [], confirm: null, offline: true }
   return {
     reply: `I can do that kind of edit once the assistant is connected. Right now I understand direct requests like "remove the silences", "add captions", "make it vertical", "cut the first 3 seconds", "speed it up" or "black and white". Video is ${fmt(totalDuration(p))} long.`,
-    ops: [],
+    steps: [],
+    issues: [],
+    confirm: null,
     offline: true,
   }
 }
 
-/** One click: the full edit, like a human editor's first pass. */
-export async function autoEdit(note: string, onStatus: (s: string) => void): Promise<{ reply: string; steps: string[] }> {
-  const steps: string[] = []
+/** One click: the full edit, like a human editor's first pass. Returns the plan if it needs a confirm first. */
+export async function autoEdit(
+  note: string,
+  onStatus: (s: string) => void,
+): Promise<{ reply: string; results: StepResult[]; issues: string[]; pending?: { steps: Op[]; confirm: string } }> {
+  const results: StepResult[] = []
+  const local = async (ops: Op[]) => results.push(...(await runPlan(ops)).filter((x) => !/^No /.test(x.text)))
   onStatus('Cropping and cutting dead air')
-  steps.push(...(await runOps([{ type: 'crop', auto: true }, { type: 'remove_silences', level: 'normal' }])).filter((x) => !/^No /.test(x)))
+  await local([{ type: 'crop', auto: true }, { type: 'remove_silences', level: 'normal' }])
   onStatus('Transcribing')
-  steps.push(...(await runOps([{ type: 'remove_filler_words' }, { type: 'captions', on: true, style: 'pop', position: 'bottom', words_per_line: 3 }])).filter((x) => !/^No /.test(x)))
+  await local([{ type: 'remove_filler_words' }, { type: 'captions', on: true, style: 'pop', position: 'bottom', words_per_line: 3 }])
   if (!(await checkAI())) {
-    return { reply: 'I cut the dead air and the ums and added captions. Connect the assistant for retake cuts, zooms, callouts and cards.', steps }
+    return { reply: 'I cut the dead air and the ums and added captions. Connect the assistant for retake cuts, zooms, callouts and cards.', results, issues: [] }
   }
   onStatus('Watching the video and planning the edit')
   const req = `Edit this video for me.${note ? ` Notes from me: ${note}` : ''}`
-  const { reply, ops } = await askAssistant([{ role: 'user', content: req }], ed().project, ed().time, 'auto')
+  const a = await askAssistant([{ role: 'user', content: req }], ed().project, ed().time, 'auto')
+  if (a.confirm) return { reply: a.reply, results, issues: a.issues, pending: { steps: a.steps, confirm: a.confirm } }
   onStatus('Applying the edit')
-  steps.push(...(await runOps(ops)))
-  return { reply, steps }
+  results.push(...(await runPlan(a.steps)))
+  return { reply: a.reply, results, issues: a.issues }
 }
+

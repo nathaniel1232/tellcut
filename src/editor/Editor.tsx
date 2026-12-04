@@ -90,7 +90,7 @@ export default function Editor() {
       ((window as any).__tcSrc = true), fetch(src)
         .then((r) => r.blob())
         .then((b) => addFiles([new File([b], src.split('/').pop()!, { type: b.type || 'video/mp4' })]))
-    if (import.meta.env.DEV) import('./ops').then((m) => ((window as any).tellcut = { runOps: m.runOps, ed, engine }))
+    if (import.meta.env.DEV) Promise.all([import('./ops'), import('./ai')]).then(([m, a]) => ((window as any).tellcut = { runOps: m.runOps, runPlan: m.runPlan, ai: a, ed, engine }))
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement
       if (el.closest('input, textarea, [contenteditable=true]')) return

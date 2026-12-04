@@ -10,6 +10,7 @@
     "skipLibCheck": true,
     "types": ["vite/client"],
     "isolatedModules": true,
+    "allowImportingTsExtensions": true,
     "noUnusedLocals": false
   },
   "include": ["src"]

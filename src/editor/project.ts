@@ -345,7 +345,39 @@ export function updateClipsInRange(
 /** Speed for a span (or the whole video), clamped to 0.25x..4x. */
 export function setSpeed(p: Project, speed: number, a?: number, b?: number): Project {
   speed = Math.min(Math.max(speed, 0.25), 4)
-  return updateClipsInRange(p, (c) => ({ ...c, speed }), a, b)
+  const before = a == null || b == null ? p : splitAt(splitAt(p, a), b)
+  const after = updateClipsInRange(p, (c) => ({ ...c, speed }), a, b)
+  // stretch every timed thing with the clip it sits on
+  return before.clips.length === after.clips.length ? mapTimes(after, timeMap(before, after)) : after
+}
+
+/** Old timeline time -> new, when the clips line up one to one and only their lengths changed. */
+export function timeMap(before: Project, after: Project): (t: number) => number {
+  const so = clipStarts(before)
+  const sn = clipStarts(after)
+  return (t: number) => {
+    for (let i = 0; i < before.clips.length; i++) {
+      const lo = clipLen(before.clips[i])
+      if (t < so[i] + lo || i === before.clips.length - 1) return sn[i] + (Math.min(t - so[i], lo) * clipLen(after.clips[i])) / (lo || 1)
+    }
+    return t
+  }
+}
+
+/** Move every timed item (text, zooms, effects, graphics, sounds, pictures) through a time map. */
+export function mapTimes(p: Project, f: (t: number) => number): Project {
+  const span = <T extends { start: number; end: number }>(x: T): T => ({ ...x, start: f(x.start), end: f(x.end) })
+  const keys = <K extends { t: number }>(k?: K[]) => k?.map((x) => ({ ...x, t: f(x.t) }))
+  return {
+    ...p,
+    texts: p.texts.map((x) => (x.behind?.keys ? { ...span(x), behind: { ...x.behind, keys: keys(x.behind.keys) } } : span(x))),
+    effects: p.effects.map(span),
+    zooms: p.zooms.map(span),
+    pips: p.pips.map(span),
+    overlays: p.overlays.map(span),
+    sounds: p.sounds.map((x) => ({ ...x, time: f(x.time) })),
+    graphics: p.graphics.map((g) => (g.kind === 'counter' ? { ...span(g), events: g.events.map(f) } : { ...span(g), keys: keys(g.keys) })) as Graphic[],
+  }
 }
 
 export type TimelineWord = Word & { i: number; t0: number; t1: number; clipId: string }

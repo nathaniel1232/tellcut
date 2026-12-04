@@ -1,11 +1,26 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, Clip, Mic, Send, Spark, Undo, X } from '../icons'
-import { askAssistant, autoEdit, checkAI, type ChatTurn } from './ai'
-import { runOps } from './ops'
+import { askAssistant, autoEdit, checkAI, AssistantError, type ChatTurn } from './ai'
+import { runPlan, type Op, type StepResult } from './ops'
 import type { Project } from './project'
 import { ed, useEditor } from './store'
 
-type Msg = { id: number; role: 'user' | 'assistant'; text: string; images?: string[]; steps?: string[]; before?: Project; undone?: boolean; error?: boolean }
+type Msg = {
+  id: number
+  role: 'user' | 'assistant'
+  text: string
+  images?: string[]
+  results?: StepResult[] // what each step did
+  issues?: string[] // steps the server dropped as invalid
+  pending?: { steps: Op[]; confirm: string } // a big change waiting for Apply
+  cancelled?: boolean
+  before?: Project
+  undone?: boolean
+  error?: boolean
+}
+
+const label = (op: Op) => (typeof op.why === 'string' && op.why) || op.type.replace(/_/g, ' ')
+const errText = (e: unknown, d: string) => (e instanceof AssistantError ? e.message : d)
 
 const SUGGESTIONS = [
   'Make it vertical for TikTok with captions',
@@ -71,21 +86,48 @@ export default function Chat() {
     }
     const refs = images
     const userMsg: Msg = { id: nextId++, role: 'user', text, images: refs.length ? refs : undefined }
-    const history: ChatTurn[] = [...msgs, userMsg].filter((m) => !m.error).map((m) => ({ role: m.role, content: m.text + (m.steps?.length ? `\n[Applied: ${m.steps.join('; ')}]` : '') }))
+    const history: ChatTurn[] = [...msgs, userMsg]
+      .filter((m) => !m.error)
+      .map((m) => ({
+        role: m.role,
+        content:
+          m.text +
+          (m.results?.length ? `\n[Applied: ${m.results.map((x) => (x.ok ? x.text : `${x.text} (failed)`)).join('; ')}]` : '') +
+          (m.pending ? `\n[Proposed, ${m.cancelled ? 'user cancelled it' : 'not applied yet'}: ${m.pending.steps.map(label).join('; ')}]` : '') +
+          (m.undone ? '\n[The user undid this]' : ''),
+      }))
     setMsgs((m) => [...m, userMsg])
     setInput('')
     setImages([])
     setThinking(true)
     try {
       const before = ed().project
-      const { reply, ops } = await askAssistant(history, before, ed().time, 'chat', refs)
+      const a = await askAssistant(history, before, ed().time, 'chat', refs)
       setThinking(false)
-      const steps = ops.length ? await runOps(ops) : []
+      if (a.confirm && a.steps.length) {
+        setMsgs((m) => [...m, { id: nextId++, role: 'assistant', text: a.reply, issues: a.issues, pending: { steps: a.steps, confirm: a.confirm! } }])
+        return
+      }
+      const results = a.steps.length ? await runPlan(a.steps) : []
       const changed = ed().project !== before
-      setMsgs((m) => [...m, { id: nextId++, role: 'assistant', text: reply, steps, before: changed ? before : undefined }])
-    } catch (e: any) {
+      setMsgs((m) => [...m, { id: nextId++, role: 'assistant', text: a.reply, results, issues: a.issues, before: changed ? before : undefined }])
+    } catch (e) {
       setThinking(false)
-      setMsgs((m) => [...m, { id: nextId++, role: 'assistant', text: 'Something went wrong reaching the assistant. Try again in a moment.', error: true }])
+      setMsgs((m) => [...m, { id: nextId++, role: 'assistant', text: errText(e, 'Something went wrong reaching the assistant. Try again in a moment.'), error: true }])
+    }
+  }
+
+  async function applyPending(msg: Msg) {
+    if (!msg.pending || thinking) return
+    setThinking(true)
+    const before = ed().project
+    try {
+      const results = await runPlan(msg.pending.steps)
+      const changed = ed().project !== before
+      setMsgs((m) => m.map((x) => (x.id === msg.id ? { ...x, pending: undefined, results, before: changed ? before : undefined } : x)))
+    } finally {
+      ed().set({ busy: null })
+      setThinking(false)
     }
   }
 
@@ -97,10 +139,10 @@ export default function Chat() {
     setThinking(true)
     const before = ed().project
     try {
-      const { reply, steps } = await autoEdit(note, (text) => ed().set({ busy: { text } }))
-      setMsgs((m) => [...m, { id: nextId++, role: 'assistant', text: reply, steps, before }])
-    } catch (e: any) {
-      setMsgs((m) => [...m, { id: nextId++, role: 'assistant', text: e?.message ?? 'The edit failed. Try again.', error: true, before: ed().project !== before ? before : undefined }])
+      const { reply, results, issues, pending } = await autoEdit(note, (text) => ed().set({ busy: { text } }))
+      setMsgs((m) => [...m, { id: nextId++, role: 'assistant', text: reply, results, issues, pending, before: ed().project !== before ? before : undefined }])
+    } catch (e) {
+      setMsgs((m) => [...m, { id: nextId++, role: 'assistant', text: errText(e, 'The edit failed. Try again.'), error: true, before: ed().project !== before ? before : undefined }])
     } finally {
       ed().set({ busy: null })
       setThinking(false)
@@ -109,8 +151,9 @@ export default function Chat() {
 
   function undoMsg(msg: Msg) {
     if (!msg.before) return
+    // transcripts are not edits: keep the words found since, so undo never loses them
     const before = msg.before
-    ed().commit(() => before)
+    ed().commit((cur) => ({ ...before, words: cur.words, transcribed: cur.transcribed, languages: cur.languages }))
     setMsgs((m) => m.map((x) => (x.id === msg.id ? { ...x, undone: true } : x)))
   }
 
@@ -211,12 +254,42 @@ export default function Chat() {
             ) : (
               <div key={m.id} className="max-w-[95%]">
                 {m.text && <p className={`text-[14px] leading-relaxed ${m.error ? 'text-red-400' : 'text-ed-text'}`}>{m.text}</p>}
-                {!!m.steps?.length && (
+                {m.pending && (
+                  <div className="mt-2.5 overflow-hidden rounded-xl border border-ed-line">
+                    <p className="border-b border-ed-line px-3 py-2 text-[13px] text-ed-text">{m.pending.confirm} Apply it?</p>
+                    <div className="max-h-40 overflow-y-auto px-3 py-2 text-[12px] leading-relaxed text-ed-mute">
+                      {m.pending.steps.slice(0, 40).map((op, i) => (
+                        <div key={i}>{label(op)}</div>
+                      ))}
+                      {m.pending.steps.length > 40 && <div>and {m.pending.steps.length - 40} more</div>}
+                    </div>
+                    {m.cancelled ? (
+                      <p className="bg-ed-raise px-3 py-2 text-[12px] text-ed-dim">Not applied</p>
+                    ) : (
+                      <div className="flex gap-px bg-ed-line">
+                        <button disabled={thinking} onClick={() => applyPending(m)} className="flex-1 bg-ed-raise px-3 py-2 text-[12px] font-medium text-ed-text transition hover:bg-ed-hover">
+                          Apply
+                        </button>
+                        <button onClick={() => setMsgs((all) => all.map((x) => (x.id === m.id ? { ...x, cancelled: true } : x)))} className="flex-1 bg-ed-raise px-3 py-2 text-[12px] text-ed-mute transition hover:bg-ed-hover hover:text-ed-text">
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+                {!!m.issues?.length && (
+                  <div className="mt-2 space-y-0.5 text-[12px] leading-relaxed text-ed-dim">
+                    {m.issues.map((x, i) => (
+                      <p key={i}>{x}</p>
+                    ))}
+                  </div>
+                )}
+                {!!m.results?.length && (
                   <div className={`mt-2.5 overflow-hidden rounded-xl border border-ed-line ${m.undone ? 'opacity-50' : ''}`}>
-                    {m.steps.map((s, i) => (
+                    {m.results.map((s, i) => (
                       <div key={i} className="flex items-center gap-2.5 border-b border-ed-line px-3 py-2 text-[13px] last:border-b-0">
-                        <Check size={14} className={m.undone ? 'text-ed-dim' : 'text-[#46d483]'} />
-                        <span className={m.undone ? 'line-through' : ''}>{s}</span>
+                        {s.ok ? <Check size={14} className={m.undone ? 'text-ed-dim' : 'text-[#46d483]'} /> : <X size={14} className="text-red-400" />}
+                        <span className={`${m.undone ? 'line-through' : ''} ${s.ok ? '' : 'text-ed-mute'}`}>{s.text}</span>
                       </div>
                     ))}
                     {m.before && (

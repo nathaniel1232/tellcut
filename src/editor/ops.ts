@@ -8,6 +8,7 @@ import {
   keepRange,
   mergeRanges,
   setSpeed,
+  timeMap,
   sourceToTimeline,
   splitAt,
   timelineWords,
@@ -567,4 +568,95 @@ export async function runOps(ops: Op[]): Promise<string[]> {
     }
   }
   return out
+}
+
+/* ---------- whole plans from the assistant ---------- */
+
+export type StepResult = { text: string; ok: boolean; why?: string }
+const FAILED = /^(Skipped|Could not|Failed|No clip|There is no|Transitions go|No pauses cut)/
+
+/**
+ * Run a checked plan as ONE change (one undo step). Every time in the plan refers to the edit as it
+ * was before the plan, so: things placed in time run first, then cuts and ranged speed changes from
+ * the end of the video backwards (each one leaves earlier times untouched), then whole-video passes.
+ */
+export async function runPlan(steps: Op[]): Promise<StepResult[]> {
+  const s0 = ed()
+  const pastLen = s0.past.length
+  const p0 = s0.project
+  const T = totalDuration(p0)
+  const words = timelineWords(p0)
+  const results: StepResult[] = []
+  const placed: Op[] = []
+  const passes: Op[] = []
+  // a whole-video speed change runs before the timed steps; their times are moved through it
+  let f = (t: number) => t
+  type Timed = { at: number; run: () => Promise<StepResult> }
+  const timed: Timed[] = []
+  const cut = (a: number, b: number, text: string, why?: string): Timed => ({
+    at: a,
+    run: async () => {
+      ed().commit((q) => deleteRanges(q, [[f(a), f(b)]]))
+      return { text, ok: true, why }
+    },
+  })
+  const wholeSpeed: Op[] = []
+
+  for (const op of steps) {
+    const why = typeof op.why === 'string' ? op.why : undefined
+    if (op.type === 'delete_range') {
+      const a = Math.max(0, num(op.start, 0)!)
+      const b = Math.min(T, num(op.end, 0)!)
+      if (b > a) timed.push(cut(a, b, `Cut ${a.toFixed(1)}s to ${b.toFixed(1)}s`, why))
+      else results.push({ text: 'Skipped a cut with no valid range', ok: false, why })
+    } else if (op.type === 'keep_range') {
+      const a = Math.max(0, num(op.start, 0)!)
+      const b = Math.min(T, num(op.end, T)!)
+      if (b <= a) results.push({ text: 'Skipped a trim with no valid range', ok: false, why })
+      else {
+        if (b < T) timed.push(cut(b, T, `Kept ${a.toFixed(1)}s to ${b.toFixed(1)}s`, why))
+        if (a > 0) timed.push(cut(0, a, b < T ? 'Trimmed the start' : `Kept ${a.toFixed(1)}s to ${b.toFixed(1)}s`, why))
+      }
+    } else if (op.type === 'delete_words') {
+      const a = num(op.from_word)
+      const b = num(op.to_word, a)
+      const span = a != null && b != null ? words.slice(a, b + 1) : []
+      if (!span.length) results.push({ text: 'Could not find those words', ok: false, why })
+      else timed.push(cut(span[0].t0, span[span.length - 1].t1, `Cut "${span.map((w) => w.text).join(' ').slice(0, 60)}"`, why))
+    } else if (op.type === 'set_speed' && op.start != null && op.end != null) {
+      const a = Math.max(0, num(op.start, 0)!)
+      timed.push({ at: a, run: async () => ({ text: await runOp({ ...op, start: f(a), end: f(num(op.end, a)!) }), ok: true, why }) })
+    } else if (op.type === 'set_speed') wholeSpeed.push(op)
+    else if (op.type === 'remove_silences' || op.type === 'remove_filler_words') passes.push(op)
+    else placed.push(op)
+  }
+
+  const run = async (op: Op) => {
+    try {
+      const text = await runOp(op)
+      results.push({ text, ok: !FAILED.test(text), why: op.why })
+    } catch (e: any) {
+      results.push({ text: `Failed: ${e?.message ?? e}`, ok: false, why: op.why })
+    }
+  }
+  for (const op of placed) await run(op)
+  if (wholeSpeed.length) {
+    const before = ed().project
+    await run(wholeSpeed[wholeSpeed.length - 1]) // the last one wins; speeds are absolute
+    if (ed().project.clips.length === before.clips.length) f = timeMap(before, ed().project)
+  }
+  // overlapping cuts: later ones first; a range already removed is simply shorter now
+  for (const t of timed.sort((x, y) => y.at - x.at)) {
+    try {
+      results.push(await t.run())
+    } catch (e: any) {
+      results.push({ text: `Failed: ${e?.message ?? e}`, ok: false })
+    }
+  }
+  for (const op of passes) await run(op)
+
+  // one undo step for the whole request (skip if history was trimmed meanwhile)
+  const st = ed()
+  if (st.project !== p0 && st.past.length > pastLen && pastLen < 80) st.set({ past: st.past.slice(0, pastLen + 1) })
+  return results
 }

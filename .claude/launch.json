@@ -1,6 +1,29 @@
 {
   "version": "0.0.1",
   "configurations": [
-    { "name": "tellcut", "runtimeExecutable": "npm", "runtimeArgs": ["run", "dev", "--prefix", "/Users/midlertidig/Desktop/ManeApp/Mane1/Apps/tellcut"], "port": 5180 }
+    {
+      "name": "tellcut",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "run",
+        "dev",
+        "--prefix",
+        "/Users/midlertidig/Desktop/ManeApp/Mane1/Apps/tellcut"
+      ],
+      "port": 5180
+    },
+    {
+      "name": "tellcut-bridge",
+      "runtimeExecutable": "/usr/bin/env",
+      "runtimeArgs": [
+        "TELLCUT_BRIDGE=1",
+        "npm",
+        "run",
+        "dev",
+        "--prefix",
+        "/Users/midlertidig/Desktop/ManeApp/Mane1/Apps/tellcut"
+      ],
+      "port": 5180
+    }
   ]
 }

@@ -20,7 +20,7 @@ async function seek(v: HTMLVideoElement, t: number) {
   await new Promise((r) => v.addEventListener('seeked', r, { once: true }))
 }
 
-export type Frame = { t: number; data: string; label?: string } // base64 jpeg without prefix
+export type Frame = { t: number; data: string; label?: string; w?: number; h?: number } // base64 jpeg without prefix
 
 /** Evenly spaced frames of the edit as it is now (crop applied), timeline times attached. */
 export async function grabFrames(p: Project, max = 32, width = 512): Promise<Frame[]> {
@@ -56,7 +56,7 @@ async function grabAt(p: Project, times: number[], width: number): Promise<Frame
     cv.width = width
     cv.height = Math.round((width * sh) / sw)
     ctx.drawImage(v, cr.x * v.videoWidth, cr.y * v.videoHeight, sw, sh, 0, 0, cv.width, cv.height)
-    out.push({ t: +t.toFixed(2), data: cv.toDataURL('image/jpeg', 0.72).split(',')[1] })
+    out.push({ t: +t.toFixed(2), data: cv.toDataURL('image/jpeg', 0.72).split(',')[1], w: cv.width, h: cv.height })
   }
   return out
 }
