@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "tellcut", "runtimeExecutable": "npm", "runtimeArgs": ["run", "dev", "--prefix", "/Users/midlertidig/Desktop/ManeApp/Mane1/Apps/tellcut"], "port": 5180 }
+  ]
+}

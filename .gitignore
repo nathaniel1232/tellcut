@@ -1,0 +1,12 @@
+node_modules
+dist
+.env
+public/samples/local/
+.snapshots/
+.bridge/
+.DS_Store
+.claude/settings.local.json
+# rendered videos and thumbnails in the project root
+/*.mp4
+/*.mov
+/*.png
